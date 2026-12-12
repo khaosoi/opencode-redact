@@ -202,3 +202,150 @@ test("*KEY values shorter than 8 characters are not seeded", async () => {
     delete process.env.SHORT_KEY
   }
 })
+
+async function withEnv(vars, fn) {
+  const previous = new Map()
+  for (const [key, value] of Object.entries(vars)) {
+    previous.set(key, Object.hasOwn(process.env, key) ? process.env[key] : undefined)
+    delete process.env[key]
+    if (value !== undefined) process.env[key] = value
+  }
+  try {
+    return await fn()
+  } finally {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key]
+      else process.env[key] = value
+    }
+  }
+}
+
+test("credential rule redacts value when value matches or substrings key name", async () => {
+  const hooks = await setUp()
+  const cases = [
+    { input: 'password = "password"', pattern: /^password = "\[REDACTED:credential:[0-9a-f]{12}\]"$/ },
+    { input: "secret: secret", pattern: /^secret: \[REDACTED:credential:[0-9a-f]{12}\]$/ },
+    { input: 'private_key = "private"', pattern: /^private_key = "\[REDACTED:credential:[0-9a-f]{12}\]"$/ },
+  ]
+  for (const { input, pattern } of cases) {
+    const promptEvent = { prompt: { text: input } }
+    hooks.get("prompt")(promptEvent)
+    assert.match(promptEvent.prompt.text, pattern)
+
+    const toolEvent = { input: { command: promptEvent.prompt.text } }
+    hooks.get("execute.before")(toolEvent)
+    assert.equal(toolEvent.input.command, input)
+  }
+})
+
+test("anthropic keys are tagged as anthropic-key rather than openai-key", async () => {
+  const hooks = await setUp()
+  const anthropic = "sk-ant-" + "a".repeat(40)
+  const promptEvent = { prompt: { text: `anthropic ${anthropic} and openai ${OPENAI}` } }
+  hooks.get("prompt")(promptEvent)
+
+  assert.match(promptEvent.prompt.text, /\[REDACTED:anthropic-key:[0-9a-f]{12}\]/)
+  assert.match(promptEvent.prompt.text, /\[REDACTED:openai-key:[0-9a-f]{12}\]/)
+  assert.ok(!promptEvent.prompt.text.includes(anthropic))
+  assert.ok(!promptEvent.prompt.text.includes(OPENAI))
+
+  const toolEvent = { input: { command: promptEvent.prompt.text } }
+  hooks.get("execute.before")(toolEvent)
+  assert.equal(toolEvent.input.command, `anthropic ${anthropic} and openai ${OPENAI}`)
+})
+
+test("env vars ending in TOKEN, SECRET, PASSWORD, and PASSWD are seeded and redacted", async () => {
+  const vars = {
+    TEST_GITHUB_TOKEN: "v1tok_9x7q2w5e8r1t",
+    TEST_AUTH_SECRET: "authsec_4m8n2b6v9c1x",
+    TEST_DATABASE_PASSWORD: "dbpass_7z3y5x9w2q4e",
+    TEST_DB_PASSWD: "passwd_6k1j8h3g5f2d",
+  }
+  await withEnv(vars, async () => {
+    const hooks = await setUp()
+    const expectedRules = [
+      [vars.TEST_GITHUB_TOKEN, "env-test-github-token"],
+      [vars.TEST_AUTH_SECRET, "env-test-auth-secret"],
+      [vars.TEST_DATABASE_PASSWORD, "env-test-database-password"],
+      [vars.TEST_DB_PASSWD, "env-test-db-passwd"],
+    ]
+    for (const [secret, ruleName] of expectedRules) {
+      const promptEvent = { prompt: { text: `leaked ${secret} in stdout` } }
+      hooks.get("prompt")(promptEvent)
+      assert.match(promptEvent.prompt.text, new RegExp(`^leaked \\[REDACTED:${ruleName}:[0-9a-f]{12}\\] in stdout$`))
+      assert.ok(!promptEvent.prompt.text.includes(secret))
+
+      const toolEvent = { input: { command: promptEvent.prompt.text } }
+      hooks.get("execute.before")(toolEvent)
+      assert.equal(toolEvent.input.command, `leaked ${secret} in stdout`)
+    }
+  })
+})
+
+test("seeded env vars match longest-first when one value is a substring of another", async () => {
+  const shortVal = "sharedsec99"
+  const longVal = "prefix-sharedsec99-suffix"
+  await withEnv(
+    {
+      TEST_SHORT_TOKEN: shortVal,
+      TEST_LONG_TOKEN: longVal,
+    },
+    async () => {
+      const hooks = await setUp()
+      const original = `pair: ${longVal} and ${shortVal}`
+      const promptEvent = { prompt: { text: original } }
+      hooks.get("prompt")(promptEvent)
+
+      assert.match(
+        promptEvent.prompt.text,
+        /^pair: \[REDACTED:env-test-long-token:[0-9a-f]{12}\] and \[REDACTED:env-test-short-token:[0-9a-f]{12}\]$/,
+      )
+      assert.ok(!promptEvent.prompt.text.includes("prefix-"))
+      assert.ok(!promptEvent.prompt.text.includes("-suffix"))
+      assert.ok(!promptEvent.prompt.text.includes(shortVal))
+
+      const toolEvent = { input: { command: promptEvent.prompt.text } }
+      hooks.get("execute.before")(toolEvent)
+      assert.equal(toolEvent.input.command, original)
+    },
+  )
+})
+
+test("non-secret env vars like public keys and filesystem paths are not seeded", async () => {
+  const pubKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestPublicKey"
+  const tlsPath = "/etc/ssl/private/test-server.key"
+  const sshPath = "~/.ssh/id_ed25519"
+  const b64Secret = "/aB3+cD4eF5gH6iJ7kL8="
+  await withEnv(
+    {
+      TEST_SSH_PUBLIC_KEY: pubKey,
+      TEST_TLS_KEY: tlsPath,
+      TEST_SSH_KEY: sshPath,
+      TEST_B64_SECRET: b64Secret,
+    },
+    async () => {
+      const hooks = await setUp()
+      const event = {
+        system: [],
+        messages: [
+          {
+            parts: [
+              {
+                type: "text",
+                text: `pub=${pubKey} tls=${tlsPath} ssh=${sshPath} b64=${b64Secret}`,
+              },
+            ],
+          },
+        ],
+        tools: {},
+      }
+      hooks.get("context")(event)
+      const text = event.messages[0].parts[0].text
+      assert.ok(text.includes(`pub=${pubKey}`))
+      assert.ok(text.includes(`tls=${tlsPath}`))
+      assert.ok(text.includes(`ssh=${sshPath}`))
+      assert.match(text, /b64=\[REDACTED:env-test-b64-secret:[0-9a-f]{12}\]/)
+      assert.ok(!text.includes(b64Secret))
+    },
+  )
+})

@@ -79,12 +79,14 @@ the file.
 | `private-key` | PEM `-----BEGIN … PRIVATE KEY-----` blocks |
 | `credential` | `password: …`, `api_key=…`, `secret=…`, `token: …` |
 
-### `*KEY` environment variables
+### Secret environment variables
 
-At startup the plugin registers the values of every environment variable whose
-name ends in `KEY` (minimum 8 characters). Any occurrence of those exact values
-— pasted into the prompt, echoed by a tool (`printenv`) or shown in a file — is
-replaced before it reaches the model, and rehydrated just before a tool runs:
+At startup the plugin registers the values of environment variables whose names
+end in `KEY`, `TOKEN`, `SECRET`, `PASSWORD`, or `PASSWD` (minimum 8 characters),
+skipping obvious non-secrets such as `*_PUBLIC_KEY` and filesystem paths. Any
+occurrence of those exact values — pasted into the prompt, echoed by a tool
+(`printenv`) or shown in a file — is matched longest-first and replaced before
+it reaches the model, then rehydrated just before a tool runs:
 
 ```text
 printenv STRIPE_KEY   →   the model sees [REDACTED:env-stripe-key:0000c281e114]
@@ -133,8 +135,9 @@ two-way redaction design, the `[REDACTED:<rule>:<fingerprint>]` placeholder
 format, the detection rules, hooks, rehydration, and the deep-walking redactor
 are all the original author's work.
 
-This fork's only addition so far is the `*KEY` environment-variable seeding
-(described above) and its tests. Everything else is upstream, unchanged.
+This fork adds expanded secret environment-variable seeding (described above),
+fixes capture-group span calculation and `anthropic-key` rule ordering, and
+includes tests for these behaviours. Everything else is upstream, unchanged.
 
 ## License
 

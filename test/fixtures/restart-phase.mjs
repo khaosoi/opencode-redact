@@ -1,6 +1,6 @@
 // Runs outside the test process with a fresh module state, so the in-process
 // vault is empty every time: "rehydrate" simulates a service restart whose
-// plugin setup re-seeds *KEY env vars from the environment.
+// plugin setup re-seeds secret env vars from the environment.
 import { readFileSync } from "node:fs"
 
 const hooks = {}

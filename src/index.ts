@@ -25,7 +25,7 @@
 interface Rule {
   name: string
   re: RegExp
-  /** 1-based capture group holding the secret; defaults to the whole match. */
+  /** 1-based capture group holding the secret (requires `/d` flag); defaults to whole match. */
   group?: number
 }
 
@@ -38,8 +38,8 @@ const RULES: Rule[] = [
   { name: "github-fine-grained", re: /\bgithub_pat_[A-Za-z0-9_]{20,255}\b/g },
   { name: "gitlab-pat", re: /\bglpat-[A-Za-z0-9_\-]{20,}\b/g },
   // Model providers
-  { name: "openai-key", re: /\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}\b/g },
   { name: "anthropic-key", re: /\bsk-ant-[A-Za-z0-9_\-]{20,}\b/g },
+  { name: "openai-key", re: /\bsk-(?:proj-)?[A-Za-z0-9_\-]{20,}\b/g },
   // Other services
   { name: "slack-token", re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g },
   { name: "stripe-key", re: /\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b/g },
@@ -54,7 +54,7 @@ const RULES: Rule[] = [
   // Generic `password = "..."` / `api_key: ...` assignments (value only).
   {
     name: "credential",
-    re: /(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\b\s*[:=]\s*)(["']?)([^\s"',;]{6,})/gi,
+    re: /(\b(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)\b\s*[:=]\s*)(["']?)([^\s"',;]{6,})/gid,
     group: 3,
   },
 ]
@@ -92,20 +92,40 @@ const TOKEN_RE = /\[REDACTED:[a-z0-9-]+:[0-9a-f]{12}\]/g
 
 /**
  * Pre-seeded secrets: values of environment variables whose names end in
- * "KEY". Because the token is a deterministic fingerprint of the value,
- * re-seeding on every load also restores rehydration after a service
- * restart: old history placeholders map to the same token again.
+ * "KEY", "TOKEN", "SECRET", "PASSWORD", or "PASSWD" (skipping public keys
+ * and filesystem paths), matched longest-first. Because the token is a
+ * deterministic fingerprint of the value, re-seeding on every load also
+ * restores rehydration after a service restart: old history placeholders
+ * map to the same token again.
  */
-const seeded = new Map<string, string>() // secret value -> token
+const SEED_ENV_RE = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)$/i
+const SKIP_ENV_NAME_RE = /(?:^|_)PUB(?:LIC)?_?KEY$/i
 
-function seedEnvKeys(): void {
+function isFilesystemPath(value: string): boolean {
+  if (/^(?:~\/|\.\.?\/|[A-Za-z]:\\)/.test(value)) return true
+  if (value.startsWith("/") && !/[\s+=]/.test(value)) {
+    if (/^\/(?:Users|home|etc|var|tmp|opt|usr|root|run|private|mnt|srv|Library|Applications|System|Volumes|proc|dev|bin|sbin)\//.test(value)) {
+      return true
+    }
+    if (/^\/[\w./-]+\.[a-z0-9]{1,8}$/i.test(value)) {
+      return true
+    }
+  }
+  return false
+}
+
+let seeded: Array<[string, string]> = [] // [secret value, token], longest-first
+
+function seedEnvVars(): void {
+  const byValue = new Map<string, string>()
   for (const [name, value] of Object.entries(process.env)) {
     if (!value || value.length < 8) continue
-    if (!name.toUpperCase().endsWith("KEY")) continue
-    if (isOpaque(value)) continue
+    if (!SEED_ENV_RE.test(name) || SKIP_ENV_NAME_RE.test(name)) continue
+    if (isOpaque(value) || isFilesystemPath(value)) continue
     const token = remember(`env-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`, value)
-    seeded.set(value, token)
+    byValue.set(value, token)
   }
+  seeded = [...byValue.entries()].sort((a, b) => b[0].length - a[0].length)
 }
 
 /**
@@ -126,15 +146,18 @@ function redactString(text: string): string {
   const overlaps = (start: number, end: number) => reserved.some(([a, b]) => start < b && end > a)
   const edits: Array<{ start: number; end: number; token: string }> = []
 
-  // Exact matches for pre-seeded env-var values. These run before the shape
-  // rules so a rule cannot match inside or around a seeded span.
+  // Exact matches for pre-seeded env-var values (longest-first). These run
+  // before the shape rules so a rule cannot match inside or around a seeded span.
   for (const [secret, token] of seeded) {
     let from = 0
     for (;;) {
       const at = text.indexOf(secret, from)
       if (at < 0) break
+      if (overlaps(at, at + secret.length)) {
+        from = at + 1
+        continue
+      }
       from = at + secret.length
-      if (overlaps(at, at + secret.length)) continue
       reserved.push([at, at + secret.length])
       edits.push({ start: at, end: at + secret.length, token })
     }
@@ -144,13 +167,18 @@ function redactString(text: string): string {
     rule.re.lastIndex = 0
     for (const match of text.matchAll(rule.re)) {
       const whole = match[0]
-      const base = match.index ?? 0
       const secret = rule.group ? match[rule.group] : whole
       if (typeof secret !== "string" || secret.length === 0) continue
-      const at = rule.group ? whole.indexOf(secret) : 0
-      if (at < 0) continue
-      const start = base + at
-      const end = start + secret.length
+      let start: number
+      let end: number
+      if (rule.group) {
+        const span = match.indices?.[rule.group]
+        if (!span) continue
+        ;[start, end] = span
+      } else {
+        start = match.index ?? 0
+        end = start + whole.length
+      }
       if (overlaps(start, end)) continue
       reserved.push([start, end])
       edits.push({ start, end, token: remember(rule.name, secret) })
@@ -259,9 +287,10 @@ function rehydrateValue(value: unknown): unknown {
 export default {
   id: "opencode-redact",
   async setup(ctx: any) {
-    // 0. Pre-seed values of *KEY env vars so exact occurrences anywhere in
-    //    the conversation are redacted even without a credential shape.
-    seedEnvKeys()
+    // 0. Pre-seed values of *KEY, *TOKEN, *SECRET, *PASSWORD, and *PASSWD env
+    //    vars so exact occurrences anywhere in the conversation are redacted
+    //    even without a credential shape.
+    seedEnvVars()
 
     // 1. Redact the user's prompt at admission.
     await ctx.session.hook("prompt", (event: any) => {
